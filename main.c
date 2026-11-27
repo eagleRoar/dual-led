@@ -1,16 +1,21 @@
 //====================================================================//
-// 项目：Dual LED Flash（双路交替闪灯）—— 成品板固件复刻
+// 项目：Dual LED Flash（双路交替闪灯）—— 循环播放版本
 // 主控：XC8P9525（DIP8/SOP8，OTP，1024×14bit ROM，48×8 RAM）
 // 基础工程：2_XC8P9525_RTC中断
 //
-// 本文件按 06-采集双路灯闪数据/dual.csv（2026-11-24，1MHz 采样，67.686s）
-// 的实测波形复刻固件行为，参数依据见 01-需求/闪灯模式分析报告.md。
+// 需求依据：01-需求/需求表 - 20261126.xlsx【01-循环播放版本】
+//   本板没有晶振，时基只能用内部 RC，因此不保留外部晶振分支。
+//   没有定时/常亮模式之分（4 脚不参与判断），6/7 脚一直 M1→M2 循环。
+//
+// ★ 本目录与 03-Source/dual-led-timing（6/18h 定时版本）共用 M1/M2 核心参数：
+//   节拍数（M1_N / M2_N）、M2 PWM 参数、两个内联汇编块，改一处就要改两处，
+//   否则两个版本的灯光节奏会不一致。
 //--------------------------------------------------------------------//
 // 一、引脚（物理脚号 ≠ P6x 编号）
 //   1脚 VDD / 8脚 GND
-//   2脚 OSCI(P65) / 3脚 OSCO(P64)  → 32.768kHz 晶振（LXT，作 RTC 时基）
-//   4脚 P63  → 模式检测：悬空(内部上拉)=定时模式；接地=常亮模式
-//   5脚 P62  → 常亮 LED（经 100R，高电平点亮）
+//   2脚 P65 / 3脚 P64  → 悬空不用（本板无晶振）
+//   4脚 P63  → 不参与功能判断（保留内部上拉，避免悬空）
+//   5脚 P62  → 常亮 LED（经 100R 接 VCC，低电平点亮）
 //   6脚 P61  → 交替 LED 通路 A
 //   7脚 P60  → 交替 LED 通路 B
 //
@@ -20,25 +25,21 @@
 //   两脚必须推挽输出（ODCR=0），驱动增强开到最大档（HDSxCR=0x55）。
 //--------------------------------------------------------------------//
 // 二、行为（对标实测）
-//   时基  ：由 USE_INTERNAL_RC_CLOCK 选择，一拍 ≈500ms（内部RC 499.7 / 晶振 500.0）
-//   上电  ：延时一拍（≈500ms）后立即点亮第一路；外部晶振未起振则灯一直不亮（需求1）
+//   时基  ：内部 RC，一拍 499.7ms（预分频 1:32、重装 0、122 次中断为一拍）
+//   上电  ：延时一拍（≈500ms）后立即点亮第一路
 //   M1    ：慢速交替，每拍换一路，直接交接无灭灯间隔，20 拍 ≈ 10s
 //   M2    ：约 9.5k~19kHz 互补 PWM，占空比 2%到100% 线性三角扫描，
 //           三角周期约 2.95s（单程 1.47s），峰顶 A 全开约 7.5ms，85 拍 ≈ 42.5s
-//   循环  ：M1 → M2 → M1 … 共 105 拍 ≈ 52.5s（实测 52.66s）
-//   定时模式：从上电开始计时，工作 6h 后关灯 18h，24h 循环
-//   常亮模式（4脚接地）：不做 6h/18h 循环，一直按 M1→M2 循环
+//   循环  ：M1 → M2 → M1 … 共 105 拍 ≈ 52.5s，一直循环，无定时关闭
+//   5 脚  ：工作期间一直点亮（低电平有效）
 //--------------------------------------------------------------------//
 // 三、烧录选项（必须在 XJIDE 中确认，否则现象完全不符）
-//   P63 端口       = GPIO（绝不能选 RST，否则 4 脚接地会复位）
-//   RTC            = 使能（TCC 时钟取 LXT/4，仅 USE_INTERNAL_RC_CLOCK=0 需要）
-//                    ★不开会退化成指令周期计时，现象是 M1 只有约 82ms、
-//                      整灯快约 122 倍
 //   振荡模式       = IRC 8MHz；Clocks 要与下面的 FCPU_MHZ 一致：
 //                    4 Clocks → FCPU_MHZ=2（2MHz，PWM 约 9.5kHz）
 //                    2 Clocks → FCPU_MHZ=4（4MHz，PWM 约 19kHz，需 LVR=2.5V）
-//   晶振脚内置电容 = 25pF（原理图未外挂电容）
-//   P6 上下拉控制  = 使能（P63 内部上拉生效，悬空才判为高）
+//   RTC            = 任意（本版本不使用晶振时基）
+//   P63 端口       = GPIO（本版本不读 4 脚，但不要选 RST，避免误复位）
+//   P6 上下拉控制  = 使能
 //   低压复位       = 2.5V（配 8MHz 倍频 + 2Clocks），看门狗 = 禁止
 //====================================================================//
 
@@ -47,61 +48,28 @@
 
 //==================== 版本 ====================//
 // 仅用于标识，不参与任何逻辑，也不占用 ROM（未被引用）。
-// 改固件时同步更新，方便沟通时说"0.0.1 版"。
-#define VERSION    "0.0.1"
+// 后缀 -loop = 纯交替循环版本；-timing = 6/18h 定时版本，两者不会混淆。
+#define VERSION    "0.0.2-loop"
 
 //==================== 编译开关 ====================//
-// 时基源：只决定"一拍是多少秒"，两种取值共用同一套节拍逻辑
-//（M1 = 20 拍、M2 = 85 拍、循环 = 105 拍），节拍参数与中断程序完全一致。
-//
-//   1 = 内部 RC 振荡器（仿真板用，板上无晶振）
-//       TCC 时钟 = 指令周期，预分频 1:32，重装 0（256 计数）
-//         主频 2MHz -> 一次中断 4.096ms，122 次 = 一拍 499.7ms
-//         主频 4MHz -> 一次中断 2.048ms，244 次 = 一拍 499.7ms
-//       上电晶振检测照常执行（本质是等第一拍中断），SLEEP 自动禁用
-//
-//   0 = 外部 32.768kHz 晶振（正式板用）
-//       TCC 时钟 = 晶振/4 = 8192Hz，预分频 1:32 -> 256Hz，重装 128
-//       128 计数 = 一拍 500.0ms，SLEEP 由 USE_SLEEP 决定
-#define USE_INTERNAL_RC_CLOCK   1
-
-// 定时模式关闭期（18h）是否 SLEEP 省电（前提：OPTION[RTC]=使能）
-// 第一批样片建议 0：内部 RC 时基在 SLEEP 下停振，唤醒无法在仿真板验证
-#define USE_SLEEP     0
-
 // 指令周期频率，必须与烧录选项【Clocks】对应，否则 PWM 载波和 M2 扫描速度会差 2 倍：
 //   Clocks = 4 Clocks  ->  FCPU_MHZ = 2   （IRC 8MHz / 4 = 2MHz）
 //   Clocks = 2 Clocks  ->  FCPU_MHZ = 4   （IRC 8MHz / 2 = 4MHz，软件 PWM 能到约 19kHz）
 #define FCPU_MHZ      2
 
-//==================== 时基 ====================//
-// 内部 RC（仿真板）：TCC 时钟 = 指令周期，预分频 1:32，重装 0 -> 256 计数
-//   主频 2MHz：62.5kHz x 256 = 4.096ms/次，TICKS_PER_BEAT=122 -> 499.7ms/拍
-//   主频 4MHz：125kHz  x 256 = 2.048ms/次，TICKS_PER_BEAT=244 -> 499.7ms/拍
-// 外部晶振（正式板）：TCC 时钟 = 晶振/4 = 8192Hz，预分频 1:32 -> 256Hz
-//   重装 128 -> 128 计数 = 500.0ms/拍，TICKS_PER_BEAT=1
-//   【关键前提】OPTION[RTC] 必须 = 使能，否则 CONT.7(RTCS) 被当成普通读写位，
-//   TCC 会退回指令周期时钟：PSR 1:32、重装 0、Fcpu 2MHz 时 4.096ms 一次，
-//   现象就是 M1 只有 20*4.096ms 约 82ms、整灯快约 122 倍（不是 M1 逻辑的问题）。
-#if USE_INTERNAL_RC_CLOCK
-  #define CONT_INIT        0x04    // PSR=100 1:32
-  #define TCC_RELOAD       0       // 256 计数
-  #define TICKS_PER_BEAT   (122 * FCPU_MHZ / 2)
-  #define CAN_ENTER_SLEEP  0       // 内部 RC 时基在 SLEEP 下停振，禁止休眠
-#else
-  #define CONT_INIT        0x84    // RTCS=1, PSR=100 1:32
-  #define TCC_RELOAD       128     // 128 计数 = 500ms
-  #define TICKS_PER_BEAT   1
-  #define CAN_ENTER_SLEEP  USE_SLEEP
-#endif
+//==================== 时基（内部 RC）====================//
+// 本板没有晶振，TCC 时钟固定取指令周期，预分频 1:32，重装 0 -> 256 计数
+//   主频 2MHz：62.5kHz x 256 = 4.096ms/次，122 次中断 = 一拍 499.7ms
+//   主频 4MHz：125kHz  x 256 = 2.048ms/次，244 次中断 = 一拍 499.7ms
+// 分频次数由 FCPU_MHZ 自动派生，改烧录 Clocks 时不用手改这里。
+#define CONT_INIT        0x04    // PSR=100 1:32
+#define TCC_RELOAD       0       // 256 计数
+#define TICKS_PER_BEAT   (122 * FCPU_MHZ / 2)
 
 //==================== 节拍参数（1 拍 ≈ 500ms）====================//
 #define M1_N       20                    // M1：20 拍 ≈ 10s（实测 10.02s）
 #define M2_N       85                    // M2：85 拍 ≈ 42.5s（实测 42.64s）
 #define CYCLE_N    (M1_N + M2_N)         // 一个循环 105 拍 ≈ 52.5s（实测 52.66s）
-
-#define WORK_TICKS 43200UL     // 6h  = 21600s / 0.5s
-#define DAY_TICKS  172800UL    // 24h = 86400s / 0.5s
 
 //==================== M2 软件 PWM 参数 ====================//
 // 一个 PWM 周期切成 50 份：A 路 g_d 份 + B 路 g_e 份（g_d+g_e 恒为 M2_UNIT）
@@ -112,23 +80,16 @@
 #define M2_PEAK     (unsigned int)(7500UL  * FCPU_MHZ / PWM_TCY)   // 峰顶保持 7.5ms
 #define M2_CHUNK    32         // 每个汇编块包含的周期数，越小模式切换越快
 
-#define MODE_TIMER  0          // 定时模式（P63 悬空/高）
-#define MODE_ALWAYS 1          // 常亮模式（P63 接地）
-
 //==================== 端口定义 ====================//
 #define LED_A      PORT6_0     // 7脚：交替通路 A
 #define LED_B      PORT6_1     // 6脚：交替通路 B
 #define LED_C      PORT6_2     // 5脚：常亮 LED
-#define PIN_MODE   PORT6_3     // 4脚：模式检测输入
 
 //==================== 全局变量 ====================//
-volatile unsigned long g_tick;          // 拍计时（0..DAY_TICKS-1）
-volatile unsigned char g_mode;          // MODE_TIMER / MODE_ALWAYS
 volatile unsigned char g_osc_ok;        // 首个中断到来后置 1（时基已工作）
 volatile unsigned int  g_beat_ticks;    // 本拍内已过的 tick 数（必须 16 位）
 volatile unsigned char g_cyc;           // 循环内拍序号 1..CYCLE_N
 volatile unsigned char g_out;           // M1 相位：1=A 路，0=B 路
-volatile unsigned char g_off;           // 1=定时模式关闭期
 volatile unsigned char g_m2on;          // 1=主循环需执行 M2 扫描
 
 // 下面 4 个变量被内联汇编直接读写，必须保持 volatile
@@ -140,7 +101,7 @@ volatile unsigned char g_nb;      // 汇编块内剩余的 PWM 周期数
 //==================== 函数声明 ====================//
 void file_clrRam(void);
 void file_init(void);
-void file_osc_check(void);
+void file_startup_delay(void);
 void file_m1_out(void);
 void file_m2_run(void);
 void file_m2_block(void);
@@ -156,21 +117,14 @@ void main(void)
     file_clrRam();                 // 清 RAM
     file_init();                   // 端口 + 时基 + 变量清零
 
-    // 需求1：开机延时一拍（内部 RC 499.7ms / 晶振 500ms），延时期间灯全灭。
-    // 这一拍同时用于等待时基工作；外部晶振不起振则停在此处，灯一直不亮。
-    file_osc_check();
+    // 开机延时一拍（≈500ms），延时期间灯全灭
+    file_startup_delay();
 
-    // 延时结束后再判 4 脚（此时 P63 上拉已稳定）
-    if(PIN_MODE == 0) g_mode = MODE_ALWAYS;
-    else              g_mode = MODE_TIMER;
-
-    // 延时结束的这一拍直接算作 M1 的第 1 拍：开机 ≈500ms 立即点亮 A 路，
-    // 不再多等一拍。M1 仍为 20 拍、M2 仍为 85 拍，只是整段提前 500ms。
+    // 延时结束的这一拍直接算作 M1 的第 1 拍：开机 ≈500ms 立即点亮 A 路。
     g_cyc = 1;
     g_out = 1;
-    g_off = 0;
     file_m1_out();
-    LED_C = 1;
+    LED_C = 0;                     // 5 脚低电平点亮，常亮灯同步开始工作
 
     EI();                          // 开总中断，此后节拍由 ISR 驱动
 
@@ -180,13 +134,6 @@ void main(void)
         {
             file_m2_run();         // M2：阻塞执行占空比扫描，直到 g_m2on 被清 0
             file_m1_out();         // 清掉残余 PWM 状态，按当前 M1 相位重刷引脚
-        }
-        else if(g_off)
-        {
-#if CAN_ENTER_SLEEP
-            SLEEP();               // 18h 关闭期：等 TCC 中断唤醒
-#endif
-            NOP();
         }
         else
         {
@@ -218,23 +165,20 @@ void file_init(void)
     IOCP_W(HDS0CR,0x55);           // P60 灌/拉电流最大档（220mA / 210mA）
     IOCP_W(HDS1CR,0x55);           // P61 最大档（215mA / 220mA）
     IOCP_W(HDS2CR,0x55);           // P62 最大档（210mA / 225mA）
-    IOCP_W(PHCR,  0xF7);           // 仅 P63 上拉使能（悬空=高=定时模式）
+    IOCP_W(PHCR,  0xF7);           // 仅 P63 上拉使能（4 脚不用，上拉避免悬空）
     IOCP_W(PDCR,  0xFF);           // P63..P60 下拉全部禁止
-    IOCP_W(PHDCR, 0xFF);           // P65/P64 下拉禁止（不影响晶振）
+    IOCP_W(PHDCR, 0xFF);           // P65/P64 下拉禁止
 
-    LED_A = 0;                     // 两脚同低，灯不亮
+    LED_A = 0;                     // 6/7 两脚同低，灯不亮
     LED_B = 0;
-    LED_C = 0;
+    LED_C = 1;                     // 5 脚低电平点亮，上电先输出高 = 灭
 
     // 全部全局变量显式清零（udata 不保证上电为 0）
-    g_tick       = 0;
     g_beat_ticks = 0;
     g_cyc        = 0;
     g_out        = 0;
-    g_off        = 0;
     g_m2on       = 0;
     g_osc_ok     = 0;
-    g_mode       = MODE_TIMER;
     g_d          = 1;
     g_e          = M2_UNIT - 1;
     g_cnt        = 0;
@@ -242,21 +186,18 @@ void file_init(void)
 
     // 时基：按手册要求，切换 PSR 前先关 WDT
     IOCP_W(WDTCR, 0x00);
-    CONTW(CONT_INIT);              // RTCS/PSR 设定
+    CONTW(CONT_INIT);              // PSR 设定（RTCS=0，取指令周期）
     TCC = TCC_RELOAD;              // 重装（同时清预分频器）
 
-    CPUCON = 0x08;                 // TCCWE=1：休眠时时基继续工作并可唤醒
     ISR    = 0x00;                 // 清全部中断标志
     IOCP_W(IMR, 0x01);             // 只使能 TCC 溢出中断
 }
 
 //====================================================================//
-// 需求1：上电延时一拍 + 时基起振检测
+// 上电延时一拍（≈500ms），延时期间灯全灭
 //   延时由 TCC 硬件产生，不是软件空循环，真实耗时就是一次拍长。
-//   外部晶振未起振时永远等不到中断，死等在此，LED 保持全灭（芯片不工作）。
-//   内部 RC 时基下中断必然到来，本函数等价于"等第一拍"。
 //====================================================================//
-void file_osc_check(void)
+void file_startup_delay(void)
 {
     g_osc_ok     = 0;
     g_beat_ticks = 0;
@@ -269,7 +210,6 @@ void file_osc_check(void)
     DI();
 
     // 延时结束，计时从此刻重新开始
-    g_tick       = 0;
     g_beat_ticks = 0;
     TCC          = TCC_RELOAD;
     ISR          = 0x00;
@@ -443,9 +383,8 @@ void file_m2_run(void)
 }
 
 //====================================================================//
-// TCC 中断服务程序：凑满 TICKS_PER_BEAT 次中断即为一拍
-//   （内部 RC 时基 122 次 = 499.7ms；晶振时基 1 次 = 500ms）
-//   M1/M2 循环与 6h/18h 全部在此推进
+// TCC 中断服务程序：凑满 TICKS_PER_BEAT 次中断即为一拍（RC 时基 122 次 = 499.7ms）
+//   M1/M2 循环全部在此推进
 //   注意：清中断标志必须整字节写（不能用 BTC / AND）
 //====================================================================//
 void int_isr(void) __interrupt
@@ -465,60 +404,33 @@ void int_isr(void) __interrupt
 
             if(g_osc_ok == 0)
             {
-                g_osc_ok = 1;      // 第一拍已到，时基开始工作
+                g_osc_ok = 1;          // 第一拍已到，上电延时结束
             }
             else
             {
-                g_tick++;
+                g_cyc++;
+                if(g_cyc > CYCLE_N) g_cyc = 1;
 
-                if(g_mode == MODE_TIMER)
+                if(g_cyc <= M1_N)
                 {
-                    if(g_tick >= DAY_TICKS) g_tick = 0;
-                    if(g_tick >= WORK_TICKS) g_off = 1;
-                    else                     g_off = 0;
-                }
-                else
-                {
-                    g_off = 0;     // 常亮模式不做 6h/18h 循环
-                }
-
-                if(g_off)
-                {
-                    // 关闭期：全灭，并让主循环退出 M2
+                    // M1：每拍翻转一次，两路直接交接
                     g_m2on = 0;
-                    g_cyc  = 0;
-                    LED_A  = 0;
-                    LED_B  = 0;
-                    LED_C  = 0;
-                }
-                else
-                {
-                    LED_C = 1;
-
-                    g_cyc++;
-                    if(g_cyc > CYCLE_N) g_cyc = 1;
-
-                    if(g_cyc <= M1_N)
+                    g_out ^= 1;
+                    if(g_out)
                     {
-                        // M1：每拍翻转一次，两路直接交接
-                        g_m2on = 0;
-                        g_out ^= 1;
-                        if(g_out)
-                        {
-                            LED_B = 0;
-                            LED_A = 1;
-                        }
-                        else
-                        {
-                            LED_A = 0;
-                            LED_B = 1;
-                        }
+                        LED_B = 0;
+                        LED_A = 1;
                     }
                     else
                     {
-                        // M2：交给主循环做软件 PWM
-                        g_m2on = 1;
+                        LED_A = 0;
+                        LED_B = 1;
                     }
+                }
+                else
+                {
+                    // M2：交给主循环做软件 PWM
+                    g_m2on = 1;
                 }
             }
         }
