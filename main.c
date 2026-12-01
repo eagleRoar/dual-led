@@ -257,9 +257,10 @@ void file_vprot_arm(void)
 void file_vprot_halt(void)
 {
     DI();                          // 关总中断
-    IOCP_W(IMR,   0x00);           // 关全部中断源
     IOCP_W(WDTCR, 0x00);           // 关看门狗
+    IOCP_W(IMR,   0x00);           // 关全部中断源
     ISR = 0x00;                    // 清全部中断标志
+    CPUCON = 0x00;                 // TCCWE=0：停掉 TCC，杜绝休眠被时基唤醒
     IOCP_W(P6CR,  0x38);           // P65/P64/P63 输入；P62/P61/P60 输出
     IOCP_W(ODCR,  0x00);           // 推挽
     IOCP_W(HDS0CR,0x55);           // 驱动能力保持最大档（与正常工作时一致）
