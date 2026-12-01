@@ -32,45 +32,55 @@
 //           三角周期约 2.95s（单程 1.47s），峰顶 A 全开约 7.5ms，85 拍 ≈ 42.5s
 //   循环  ：M1 → M2 → M1 … 共 105 拍 ≈ 52.5s，一直循环，无定时关闭
 //   5 脚  ：工作期间一直点亮（低电平有效）
-//   保护  ：VDD 跌到 LVR 触发点(2.3V) → 5/6/7 全部关闭并锁存，
-//           电池电压回升也不恢复，必须断电再上电才重新开始（见第四节）
+//   保护  ：连续 5 次上电都活不过 2 秒（电池带不动 LED 负载）→ 5/6/7 全灭 + 睡眠，
+//           电压回升也不恢复；用户按开关/拔电池再来电则正常开机（见第四节）
 //--------------------------------------------------------------------//
 // 三、烧录选项（必须在 XJIDE 中确认，否则现象完全不符）
 //   振荡模式       = IRC 8MHz；Clocks 要与下面的 FCPU_MHZ 一致：
 //                    4 Clocks → FCPU_MHZ=2（2MHz，PWM 约 9.5kHz）
 //                    2 Clocks → FCPU_MHZ=4（4MHz，PWM 约 19kHz）
-//   RTC            = 任意（本版本不使用晶振时基）
+//   RTC            = 禁止 ★必须★（本板没有晶振！0.0.4 批量出问题时，烧的 .xbin
+//                     实际是定时版（晶振版）的选项字，晶振脚 2/3 悬空却打开 LXT）
+//   晶振脚内置电容  = 关闭（同上，板上没有晶振）
 //   P63 端口       = GPIO（本版本不读 4 脚，但不要选 RST，避免误复位）
 //   P6 上下拉控制  = 使能
 //   低压复位       = 2.3V  ★必须★（2.0V 关机保护就是靠这一档触发的）
 //   Clocks         = 4 Clocks（Fcpu=2MHz）：LVR 2.3V 档允许 Fcpu 0~4MHz
 //   看门狗         = 禁止 ★必须★（WDT 复位会被误判成低压保护而永久锁死）
+//   POWER          = HIGH（2026-12-01 需求方确认就用 HIGH，不用再改）
 //====================================================================//
 // 四、低压关机保护（需求 R-06「2.0V 关机保护」）
 //   硬件限制：XC8P9525 没有 ADC、没有比较器、没有可读的低压标志，
 //             唯一与电压有关的是 LVR（8 档：1.2/1.6/1.8/2.3/2.5/2.9/3.1/3.3V，
 //             精度 ±0.2V，且是"复位"不是"关机"）。所以 2.0V 只能用 LVR 2.3V 兜底。
-//   锁存原理（SRAM 保持法）：LVR 复位不清 SRAM，已在仿真板实测确认。
-//     1) 正常上电：RAM 是随机值 → 标记不匹配 → 正常闪灯；
-//     2) 稳定运行满 VPROT_ARM_BEATS 拍（默认 10 拍 ≈5s）后才写入标记，称为"布防"；
-//     3) 布防之后电压跌到 2.3V：LVR 复位 → RAM 内容仍在
-//        → 标记匹配 → 判定"低压保护" → 5/6/7 全灭 + SLEEP，不再输出；
-//     4) 之后电压回升到 3V：芯片仍在 SLEEP（无中断源），依旧全灭；
-//     5) 用户断电再上电：RAM 掉电丢失 → 标记不匹配 → 恢复正常工作。
-//     误判概率：4 字节标记全匹配约 1/2^32，可忽略。
 //
-//   为什么要"延迟布防"（重要）：
-//     电压低于 LVR 时芯片处于复位状态，没有代码在跑，无法直接给"低于 LVR 多久"计时。
-//     等价做法：上电后稳定跑满 N 秒才布防 —— 能跑满 N 秒，就说明这 N 秒电压都够；
-//     中途若跌到 LVR，芯片复位、标记还没写，下次启动照常，不会被误锁。
-//     （上电瞬间电压还没爬到位、大电流 LED 点亮瞬间把电源拉低，都属于这种情况。）
-//   代价（必须知道）：
-//     布防前的这几秒里若电压真的撑不住，芯片会"亮一下→复位→再亮"地反复重启，
-//     而不是干净地锁死。若实测看到这种抖动循环，说明布防时间要缩短，
-//     或改用"启动计数"方案（连续 N 次启动失败才锁死），届时再讨论。
+//   ★ 0.0.3/0.0.4 的判据作废（"稳定 5s 后布防 → 此后任何一次复位都永久锁死"）：
+//     机械拨动开关的触点抖动、LED 220mA 冲击把 VDD 瞬间拉到 2.3V 以下、静电干扰，
+//     全都表现为 LVR 复位，但它们都不是"电池耗尽"。0.0.4 一律锁死 + SLEEP，
+//     SLEEP 电流只有微安级，断电后 VDD 靠电容放电极慢，SRAM 里的标记很久不消失，
+//     于是出现"有概率开不了机 / 按开关也不恢复"的现场问题。
 //
-//   解锁：RAM 里的标记不会自己消失，只能靠真断电（≥数秒）重新上电；
-//     按复位、重新烧录都不会清 RAM。
+//   0.0.5 判据改为【连续早夭才锁】：不看单次复位，只看"连续几次上电都活不过 2 秒"。
+//     电池耗尽时：LED 一亮 → 大电流冲击把 VDD 拉到 2.3V 以下 → LVR 复位
+//                 → 又上电 → 又亮 → 又被拉死 …… 每次都在 1 拍内夭折；
+//     正常上下电时：上一次运行早就活了十几秒以上，计数直接清零。
+//     所以：按开关、拔电池、触点抖动、偶发一次冲击，都不会把好板子锁死；
+//           连续 VP_BAD_LIMIT(5) 次都没活过 VP_STAGE_OK(4 拍≈2s)，才判定带不动负载。
+//
+//   SRAM 记录（LVR 复位不清，真断电才丢，所以它记着"上一次运行的情况"）：
+//     g_vr_sig/g_vr_inv/g_vr_chk = 0xA5/0x5A/0x3C 三字节标记
+//                                 （冷启动随机值同时命中约 1/2^24，可忽略）
+//     g_vr_stage = 本次运行已经活过几拍（饱和在 VP_STAGE_OK）
+//     g_vr_bad   = 连续"早夭"次数
+//   上电判定：
+//     标记对不上（真断电）          → 视为冷启动，g_vr_bad 归零；
+//     标记对得上且 stage <  4 拍    → 上一次是被拉死的，g_vr_bad + 1；
+//     标记对得上且 stage >= 4 拍    → 上一次活够了，视为用户正常关机，g_vr_bad 归零。
+//
+//   进入保护：5/6/7 全灭 + SLEEP（中断源全关，只有复位能醒）。
+//     睡之前先把记录改成"上一次活够了"，这样用户按开关/拔电池后一定能正常开机；
+//     而电压回升（LED 已全灭、负载已断）本身不会产生复位，所以
+//     "电源不断、电压恢复到 2.0V 以上也不许开机"这一条仍然满足。
 //====================================================================//
 
 #include "XC8P9525.h"
@@ -80,8 +90,9 @@
 // 仅用于标识，不参与任何逻辑，也不占用 ROM（未被引用）。
 // 后缀 -loop = 纯交替循环版本；-timing = 6/18h 定时版本，两者不会混淆。
 // 0.0.3-loop：新增低压关机保护（LVR 2.3V + SRAM 锁存）
-// 0.0.4-loop：低压锁存改为"稳定运行 5s 后布防"（交付客户测试版）
-#define VERSION    "0.0.4-loop"
+// 0.0.4-loop：低压锁存改为"稳定运行 5s 后布防"（交付客户测试版，现场出现开不了机）
+// 0.0.5-loop：低压判据改为"连续早夭才锁"，正常上下电不再被误锁
+#define VERSION    "0.0.5-loop"
 
 //==================== 编译开关 ====================//
 // 指令周期频率，必须与烧录选项【Clocks】对应，否则 PWM 载波和 M2 扫描速度会差 2 倍：
@@ -118,23 +129,21 @@
 #define LED_C      PORT6_2     // 5脚：常亮 LED
 
 //==================== 低压关机保护 ====================//
-// 4 字节标记：布防时写入；LVR 复位后 SRAM 保留，读回全匹配即判为低压保护
-//   这 4 个值定型后不要再改（改了等于让已出厂设备失去锁存）
-#define VPROT_M0     0x12
-#define VPROT_M1     0x34
-#define VPROT_M2     0x56
-#define VPROT_M3     0x78
+// 这几个变量是"上一次运行的情况"的记录，必须在 file_vr_save() 写新记录之前读出来
+#define VR_SIG       0xA5      // 记录有效标记 1
+#define VR_INV       0x5A      // 记录有效标记 2
+#define VR_CHK       0x3C      // 记录有效标记 3（冷启动随机同时命中约 1/2^24）
 
-// 布防延迟：上电后稳定运行满多少拍才写入标记。1 拍 ≈ 500ms → 10 拍 ≈ 5s。
-//   芯片跌到 LVR 以下是复位状态，无法给"低电压持续多久"计时，
-//   所以用"稳定运行满 N 秒"作为等价判据（见文件头第四节）。
-#define VPROT_ARM_BEATS   10            // 10 拍 ≈ 5s（要 10s 就改成 20）
+// 活满这么多拍（≈2s）就算"上一次是正常运行"，复位按正常断电处理
+#define VP_STAGE_OK      4
+// 连续这么多次都没活过 VP_STAGE_OK 拍 → 电池带不动负载，全灭 + 睡眠
+#define VP_BAD_LIMIT     5
 
-// 注意：这 4 个变量必须在 file_clrRam() 之前读取（清 RAM 会把它们清零）
-volatile unsigned char g_vp0;
-volatile unsigned char g_vp1;
-volatile unsigned char g_vp2;
-volatile unsigned char g_vp3;
+volatile unsigned char g_vr_sig;      // = VR_SIG
+volatile unsigned char g_vr_inv;      // = VR_INV
+volatile unsigned char g_vr_chk;      // = VR_CHK
+volatile unsigned char g_vr_bad;      // 连续"早夭"次数
+volatile unsigned char g_vr_stage;    // 本次运行已活过几拍（饱和在 VP_STAGE_OK）
 
 //==================== 全局变量 ====================//
 volatile unsigned char g_osc_ok;        // 首个中断到来后置 1（时基已工作）
@@ -142,7 +151,6 @@ volatile unsigned int  g_beat_ticks;    // 本拍内已过的 tick 数（必须 16 位）
 volatile unsigned char g_cyc;           // 循环内拍序号 1..CYCLE_N
 volatile unsigned char g_out;           // M1 相位：1=A 路，0=B 路
 volatile unsigned char g_m2on;          // 1=主循环需执行 M2 扫描
-volatile unsigned char g_armed;         // 1=低压锁存标记已写入（已布防）
 
 // 下面 4 个变量被内联汇编直接读写，必须保持 volatile
 volatile unsigned char g_d;       // A 路单位数
@@ -151,9 +159,8 @@ volatile unsigned char g_cnt;     // 汇编延时循环计数器
 volatile unsigned char g_nb;      // 汇编块内剩余的 PWM 周期数
 
 //==================== 函数声明 ====================//
-void file_clrRam(void);
-void file_vprot_arm(void);
-unsigned char file_vprot_latched(void);
+unsigned char file_vr_read(void);
+void file_vr_save(unsigned char bad);
 void file_vprot_halt(void);
 void file_init(void);
 void file_startup_delay(void);
@@ -169,16 +176,19 @@ unsigned char file_m2_peak_run(void);
 //====================================================================//
 void main(void)
 {
-    // ★ 低压锁存判定必须在清 RAM 之前：此时全局变量还是上一次运行留下的值
-    //   （复位后 IO 是输入状态，灯不会亮，判定期间无任何输出）
-    if(file_vprot_latched())
+    unsigned char bad;
+
+    // 先读上一次运行留下的记录（读出后由 file_vr_save 写成本次的，所以顺序不能反）
+    bad = file_vr_read();
+    file_vr_save(bad);             // 把记录写回去（后面要一直维护它）
+
+    // 连续 VP_BAD_LIMIT 次上电都活不过 VP_STAGE_OK 拍 → 电池带不动负载
+    if(bad >= VP_BAD_LIMIT)
     {
-        file_vprot_halt();         // 电压曾低于 LVR：全灭 + 睡眠，不返回
+        file_vprot_halt();         // 全灭 + 睡眠，不返回
     }
 
-    file_clrRam();                 // 清 RAM
     file_init();                   // 端口 + 时基 + 变量清零
-    g_armed = 0;                   // 尚未布防，等稳定运行够久再写标记
 
     // 开机延时一拍（≈500ms），延时期间灯全灭
     file_startup_delay();
@@ -193,14 +203,6 @@ void main(void)
 
     while(1)
     {
-        // 布防：稳定运行满 VPROT_ARM_BEATS 拍（≈5s）才写标记。
-        //   这 5s 内若电压跌到 LVR，芯片复位时标记还没写 → 下次启动不会被误锁。
-        if(g_armed == 0 && g_cyc >= VPROT_ARM_BEATS)
-        {
-            file_vprot_arm();
-            g_armed = 1;
-        }
-
         if(g_m2on)
         {
             file_m2_run();         // M2：阻塞执行占空比扫描，直到 g_m2on 被清 0
@@ -214,48 +216,53 @@ void main(void)
 }
 
 //====================================================================//
-// 清 RAM：经 RSR/IAR 间接清零
+// 读上一次运行留下的 SRAM 记录，返回"连续早夭次数"
+//   必须在 file_vr_save() 之前调用，否则记录已被本次的新值覆盖
+//   冷启动（真断电）返回 0；早夭一次返回 +1；上一次活够了返回 0
 //====================================================================//
-void file_clrRam(void)
+unsigned char file_vr_read(void)
 {
-    for(RSR = 0xD0; RSR < 0xFF; RSR++)
+    unsigned char bad;
+
+    if(g_vr_sig != VR_SIG) return 0;   // 三字节标记任一不符 = 真断电，冷启动
+    if(g_vr_inv != VR_INV) return 0;
+    if(g_vr_chk != VR_CHK) return 0;
+
+    if(g_vr_stage >= VP_STAGE_OK)      // 上一次活够了：用户正常关机/按开关
     {
-        IAR = 0;
+        return 0;
     }
-    IAR = 0;
+
+    bad = g_vr_bad;                    // 上一次没活过 2s：被低压掐断
+    if(bad < 0xFF) bad++;
+    return bad;
 }
 
 //====================================================================//
-// 低压锁存判定：标记匹配 = 上次运行是被 LVR 复位掐断的，不是真正上电
-//   必须在 file_clrRam() 之前调用，否则标记已被清零
+// 写 SRAM 记录（新的一轮运行从 0 拍开始）
+//   chk 先置无效再最后写回，万一写到一半掉电，记录作废 = 按冷启动处理，不会误锁
 //====================================================================//
-unsigned char file_vprot_latched(void)
+void file_vr_save(unsigned char bad)
 {
-    if(g_vp0 != VPROT_M0) return 0;
-    if(g_vp1 != VPROT_M1) return 0;
-    if(g_vp2 != VPROT_M2) return 0;
-    if(g_vp3 != VPROT_M3) return 0;
-    return 1;
-}
-
-//====================================================================//
-// 布防：写入标记。初始化一完成就写，尽量缩小"已开机但还没布防"的窗口
-//====================================================================//
-void file_vprot_arm(void)
-{
-    g_vp0 = VPROT_M0;
-    g_vp1 = VPROT_M1;
-    g_vp2 = VPROT_M2;
-    g_vp3 = VPROT_M3;
+    g_vr_chk   = 0x00;
+    g_vr_bad   = bad;
+    g_vr_stage = 0;
+    g_vr_inv   = VR_INV;
+    g_vr_sig   = VR_SIG;
+    g_vr_chk   = VR_CHK;
 }
 
 //====================================================================//
 // 低压保护停机：关全部外设 + 全部输出熄灭，然后进入睡眠
 //   5/6/7 全灭：P62 输出高（常亮灯低电平有效）；P60/P61 同为低（A==B 无电流）
 //   中断全部关闭、看门狗关闭 → SLEEP 之后只有复位能把芯片叫醒
+//   睡之前把记录改成"上一次活够了"：用户按开关/拔电池再来电时按正常开机处理
 //====================================================================//
 void file_vprot_halt(void)
 {
+    g_vr_bad   = 0;                // 这次保护不算早夭
+    g_vr_stage = 0xFF;             // 0xFF >= VP_STAGE_OK：下次复位视为正常上下电
+
     DI();                          // 关总中断
     IOCP_W(WDTCR, 0x00);           // 关看门狗
     IOCP_W(IMR,   0x00);           // 关全部中断源
@@ -526,6 +533,10 @@ void int_isr(void) __interrupt
         if(g_beat_ticks >= TICKS_PER_BEAT)
         {
             g_beat_ticks = 0;
+
+            // 记录"本次运行已经活过几拍"：饱和在 VP_STAGE_OK。
+            // 它在每拍都刷新，所以任何时刻被 LVR 复位，RAM 里都是最新值
+            if(g_vr_stage < VP_STAGE_OK) g_vr_stage++;
 
             if(g_osc_ok == 0)
             {
